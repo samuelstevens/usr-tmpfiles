@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "$root"
+cargo build --release
+bin="$root/target/release/usr-tmpfiles"
+export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
+
+tmp_root="$(mktemp -d)"
+trap 'rm -rf "$tmp_root"' EXIT
+
+fail() {
+  echo "acceptance failed: $*" >&2
+  exit 1
+}
+
+fail_with_output() {
+  local message="$1"
+  local output="${2:-}"
+  echo "acceptance failed: $message" >&2
+  if [[ -n "$output" ]]; then
+    echo "--- command output ---" >&2
+    printf '%s\n' "$output" >&2
+  fi
+  exit 1
+}
+
+run_expect_empty() {
+  local label="$1"
+  shift
+  local output status
+  set +e
+  output="$("$@" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    fail_with_output "$label exited $status" "$output"
+  fi
+  if [[ -n "$output" ]]; then
+    fail_with_output "$label printed output" "$output"
+  fi
+}
+
+new_case() {
+  local name="$1"
+  export HOME="$tmp_root/$name/home"
+  export XDG_CACHE_HOME="$tmp_root/$name/cache"
+  export USR_TMPFILES_ROOT="$HOME/.local/tmp"
+  export USR_TMPFILES_CLEAN_INTERVAL_SEC=3600
+  export USR_TMPFILES_TTL_SEC=86400
+  unset USR_TMPFILES_STATE_DIR
+  unset USR_TMPFILES_DEBUG
+  mkdir -p "$USR_TMPFILES_ROOT" "$XDG_CACHE_HOME/usr-tmpfiles-clean"
+}
+
+stamp_path() {
+  printf '%s/usr-tmpfiles-clean/last-attempt\n' "$XDG_CACHE_HOME"
+}
+
+wait_for_path() {
+  local path="$1"
+  local deadline=$((SECONDS + 5))
+  while [[ ! -e "$path" && "$SECONDS" -lt "$deadline" ]]; do
+    sleep 0.05
+  done
+  [[ -e "$path" ]]
+}
+
+old_touch() {
+  touch -t 200001010000 "$@"
+}
+
+recent_touch() {
+  touch "$@"
+}
+
+old_touch_symlink() {
+  touch -h -t 200001010000 "$@"
+}
+
+case_fresh_stamp_hot_path() {
+  new_case fresh-stamp
+  touch "$USR_TMPFILES_ROOT/sentinel"
+  touch "$(stamp_path)"
+  local before after
+  before="$(find "$USR_TMPFILES_ROOT" -mindepth 1 -maxdepth 1 -print | sort)"
+  for _ in $(seq 1 1000); do
+    run_expect_empty "fresh stamp run" "$bin"
+  done
+  after="$(find "$USR_TMPFILES_ROOT" -mindepth 1 -maxdepth 1 -print | sort)"
+  [[ "$before" == "$after" ]] || fail "fresh stamp run touched tmp root"
+}
+
+case_stale_stamp_launches_cleaner() {
+  new_case stale-stamp
+  local old_file="$USR_TMPFILES_ROOT/old-file"
+  printf 'old\n' >"$old_file"
+  old_touch "$old_file"
+  old_touch "$(stamp_path)"
+  run_expect_empty "stale stamp gate" "$bin"
+  wait_for_path "$(stamp_path)" || fail "stale stamp did not leave a stamp"
+  local deadline=$((SECONDS + 5))
+  while [[ -e "$old_file" && "$SECONDS" -lt "$deadline" ]]; do
+    sleep 0.05
+  done
+  [[ ! -e "$old_file" ]] || fail "stale stamp did not launch a cleaner"
+}
+
+case_concurrent_startup() {
+  new_case concurrent
+  local old_file="$USR_TMPFILES_ROOT/old-file"
+  printf 'old\n' >"$old_file"
+  old_touch "$old_file"
+  rm -f "$(stamp_path)"
+  local logs="$tmp_root/concurrent-logs"
+  local pids=()
+  local i status
+  mkdir -p "$logs"
+  for i in $(seq 1 100); do
+    "$bin" >"$logs/$i.out" 2>&1 &
+    pids+=("$!")
+  done
+  status=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || status=1
+  done
+  if [[ "$status" -ne 0 ]]; then
+    local output=""
+    for i in $(seq 1 100); do
+      if [[ -s "$logs/$i.out" ]]; then
+        output="$(cat "$logs/$i.out")"
+        break
+      fi
+    done
+    fail_with_output "one or more concurrent gates exited non-zero" "$output"
+  fi
+  wait_for_path "$(stamp_path)" || fail "concurrent gates did not produce a stamp"
+  local deadline=$((SECONDS + 5))
+  while [[ -e "$old_file" && "$SECONDS" -lt "$deadline" ]]; do
+    sleep 0.05
+  done
+  [[ ! -e "$old_file" ]] || fail "concurrent gates did not launch cleanup"
+}
+
+case_unsafe_roots() {
+  new_case unsafe-home
+  local marker="$HOME/marker"
+  printf 'keep\n' >"$marker"
+  old_touch "$marker"
+  run_expect_empty "unsafe HOME root" env USR_TMPFILES_ROOT="$HOME" "$bin" --clean
+  [[ -e "$marker" ]] || fail "unsafe HOME root was cleaned"
+
+  new_case unsafe-slash
+  run_expect_empty "unsafe / root" env USR_TMPFILES_ROOT="/" "$bin" --clean
+}
+
+case_symlink_target_is_not_touched() {
+  new_case symlink
+  local target="$tmp_root/symlink-target"
+  local link="$USR_TMPFILES_ROOT/old-link"
+  printf 'target\n' >"$target"
+  ln -s "$target" "$link"
+  old_touch_symlink "$link"
+  run_expect_empty "symlink clean" "$bin" --clean
+  [[ ! -e "$link" ]] || fail "old symlink was not removed"
+  [[ -e "$target" ]] || fail "symlink target was removed"
+  [[ "$(cat "$target")" == "target" ]] || fail "symlink target content changed"
+}
+
+case_active_directory_is_preserved() {
+  new_case active-dir
+  local dir="$USR_TMPFILES_ROOT/job"
+  mkdir -p "$dir/sub"
+  printf 'active\n' >"$dir/sub/recent"
+  recent_touch "$dir/sub/recent"
+  old_touch "$dir/sub" "$dir"
+  run_expect_empty "active directory clean" "$bin" --clean
+  [[ -e "$dir/sub/recent" ]] || fail "active directory was deleted"
+}
+
+case_old_directory_is_deleted() {
+  new_case old-dir
+  local dir="$USR_TMPFILES_ROOT/job"
+  mkdir -p "$dir/sub"
+  printf 'done\n' >"$dir/sub/old"
+  old_touch "$dir/sub/old" "$dir/sub" "$dir"
+  run_expect_empty "old directory clean" "$bin" --clean
+  [[ ! -e "$dir" ]] || fail "old directory was preserved"
+}
+
+case_noncritical_errors_are_silent_success() {
+  new_case missing-root
+  rm -rf "$USR_TMPFILES_ROOT"
+  run_expect_empty "missing tmp root" "$bin" --clean
+}
+
+case_fresh_stamp_hot_path
+case_stale_stamp_launches_cleaner
+case_concurrent_startup
+case_unsafe_roots
+case_symlink_target_is_not_touched
+case_active_directory_is_preserved
+case_old_directory_is_deleted
+case_noncritical_errors_are_silent_success
+
+echo "acceptance ok"

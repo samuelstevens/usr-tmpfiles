@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "$root"
+cargo build --release
+
+if ! command -v hyperfine >/dev/null 2>&1; then
+  echo "hyperfine is required for hot-path benchmarking" >&2
+  exit 127
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to parse hyperfine JSON" >&2
+  exit 127
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+json="$tmp/hyperfine.json"
+runs="${RUNS:-1000}"
+warmup="${WARMUP:-100}"
+p95_limit_ms="${P95_LIMIT_MS:-5}"
+
+export HOME="$tmp/home"
+export XDG_CACHE_HOME="$tmp/cache"
+export USR_TMPFILES_ROOT="$HOME/.local/tmp"
+mkdir -p "$USR_TMPFILES_ROOT" "$XDG_CACHE_HOME/usr-tmpfiles-clean"
+touch "$XDG_CACHE_HOME/usr-tmpfiles-clean/last-attempt"
+
+hyperfine -N --warmup "$warmup" --runs "$runs" --export-json "$json" "$root/target/release/usr-tmpfiles"
+
+python3 - "$json" "$p95_limit_ms" <<'PY'
+import json
+import math
+import sys
+
+path = sys.argv[1]
+limit_ms = float(sys.argv[2])
+
+with open(path, "r", encoding="utf-8") as file:
+    data = json.load(file)
+
+result = data["results"][0]
+times = sorted(result["times"])
+if not times:
+    print("bench-hot failed: hyperfine JSON contained no timing samples", file=sys.stderr)
+    sys.exit(1)
+
+def nearest_rank(percentile: float) -> float:
+    index = max(0, math.ceil((percentile / 100.0) * len(times)) - 1)
+    return times[index] * 1000.0
+
+p50_ms = nearest_rank(50)
+p95_ms = nearest_rank(95)
+p99_ms = nearest_rank(99)
+
+print(f"hot path: p50={p50_ms:.3f} ms p95={p95_ms:.3f} ms p99={p99_ms:.3f} ms limit_p95={limit_ms:.3f} ms")
+
+if p95_ms > limit_ms:
+    print(f"bench-hot failed: p95 {p95_ms:.3f} ms exceeds {limit_ms:.3f} ms", file=sys.stderr)
+    sys.exit(1)
+PY
