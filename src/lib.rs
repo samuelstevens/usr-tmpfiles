@@ -78,7 +78,11 @@ pub fn run_clean() {
 }
 
 pub fn help() -> &'static str {
-    "Usage: usr-tmpfiles [--clean] [--help]\n\nOptions:\n  --clean    Run cleanup mode\n  --help     Print help\n"
+    "Usage: usr-tmpfiles [--clean] [--help] [--version]\n\nOptions:\n  --clean      Run cleanup mode\n  --help       Print help\n  --version    Print version\n"
+}
+
+pub fn version() -> &'static str {
+    VERSION
 }
 
 impl Config {

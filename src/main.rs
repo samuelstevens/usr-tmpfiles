@@ -17,6 +17,10 @@ fn main() -> ExitCode {
             print!("{}", usr_tmpfiles::help());
             ExitCode::SUCCESS
         }
+        (Some(arg), None) if arg == "--version" => {
+            println!("usr-tmpfiles {}", usr_tmpfiles::version());
+            ExitCode::SUCCESS
+        }
         _ => {
             eprint!("{}", usr_tmpfiles::help());
             ExitCode::from(2)

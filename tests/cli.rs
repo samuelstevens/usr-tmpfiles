@@ -10,9 +10,22 @@ fn help_prints_usage() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Usage: usr-tmpfiles [--clean] [--help]"));
+    assert!(stdout.contains("Usage: usr-tmpfiles [--clean] [--help] [--version]"));
     assert!(stdout.contains("--clean"));
     assert!(stdout.contains("--help"));
+    assert!(stdout.contains("--version"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn version_prints_package_version() {
+    let output = Command::new(bin()).arg("--version").output().unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("usr-tmpfiles {}\n", env!("CARGO_PKG_VERSION"))
+    );
     assert!(output.stderr.is_empty());
 }
 
@@ -22,6 +35,6 @@ fn unknown_flag_prints_usage_and_fails() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Usage: usr-tmpfiles [--clean] [--help]"));
+    assert!(stderr.contains("Usage: usr-tmpfiles [--clean] [--help] [--version]"));
     assert!(output.stdout.is_empty());
 }
