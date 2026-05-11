@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "$root"
+
+version_from_cargo() {
+  local pkgid version
+  pkgid="$(cargo pkgid)"
+  version="${pkgid##*#}"
+  version="${version##*@}"
+  printf '%s\n' "$version"
+}
+
+version="$(version_from_cargo)"
+tag="v$version"
+dist_dir="${DIST_DIR:-dist/$tag}"
+
+if [[ "${CLEAN_DIST:-1}" == "1" ]]; then
+  rm -rf "$dist_dir"
+fi
+
+targets=(
+  aarch64-apple-darwin
+  x86_64-apple-darwin
+  aarch64-unknown-linux-musl
+  x86_64-unknown-linux-musl
+)
+
+for target in "${targets[@]}"; do
+  TARGET="$target" DIST_DIR="$dist_dir" "$root/scripts/package"
+done

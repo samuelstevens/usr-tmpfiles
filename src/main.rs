@@ -1,6 +1,12 @@
+#[cfg(not(unix))]
+compile_error!("usr-tmpfiles supports Unix-like platforms only");
+
+#[cfg(unix)]
 use std::env;
+#[cfg(unix)]
 use std::process::ExitCode;
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let _program = args.next();
@@ -11,6 +17,10 @@ fn main() -> ExitCode {
         }
         (Some(arg), None) if arg == "--clean" => {
             usr_tmpfiles::run_clean();
+            ExitCode::SUCCESS
+        }
+        (Some(arg), None) if arg == "--dry-run" => {
+            usr_tmpfiles::run_dry_run();
             ExitCode::SUCCESS
         }
         (Some(arg), None) if arg == "--help" || arg == "-h" => {

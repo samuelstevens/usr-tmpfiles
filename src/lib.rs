@@ -1,9 +1,11 @@
+#![cfg(unix)]
+
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use nix::fcntl::{FcntlArg, FdFlag, FlockArg, fcntl};
+use nix::sys::stat::fstat;
 use nix::unistd::setsid;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +31,12 @@ struct Config {
 enum CleanLock {
     File(File),
     Inherited(RawFd),
+}
+
+#[derive(Clone, Copy)]
+enum CleanMode {
+    Delete,
+    DryRun,
 }
 
 pub fn run_gate() {
@@ -67,18 +76,23 @@ pub fn run_clean() {
         return;
     };
 
-    let Some(lock) = inherited_lock().or_else(|| acquire_clean_lock(&config).map(CleanLock::File))
+    let Some(lock) =
+        inherited_lock(&config).or_else(|| acquire_clean_lock(&config).map(CleanLock::File))
     else {
         return;
     };
 
     let _lock_fd = lock.fd();
     touch_stamp(&config.stamp_path);
-    clean_tmp_root();
+    clean_tmp_root(CleanMode::Delete);
+}
+
+pub fn run_dry_run() {
+    clean_tmp_root(CleanMode::DryRun);
 }
 
 pub fn help() -> &'static str {
-    "Usage: usr-tmpfiles [--clean] [--help] [--version]\n\nOptions:\n  --clean      Run cleanup mode\n  --help       Print help\n  --version    Print version\n"
+    "Usage: usr-tmpfiles [--clean] [--dry-run] [--help] [--version]\n\nOptions:\n  --clean      Run cleanup mode\n  --dry-run    Print top-level cleanup candidates without deleting\n  --help       Print help\n  --version    Print version\n"
 }
 
 pub fn version() -> &'static str {
@@ -233,11 +247,29 @@ fn start_detached_session() -> io::Result<()> {
     setsid().map(drop).map_err(nix_to_io)
 }
 
-fn inherited_lock() -> Option<CleanLock> {
+fn inherited_lock(config: &Config) -> Option<CleanLock> {
     let fd = env::var(LOCK_FD_ENV).ok()?.parse::<RawFd>().ok()?;
     if fd < 0 {
         debug(format_args!("ignoring invalid inherited lock fd: {fd}"));
         return None;
+    }
+
+    match fd_matches_path(fd, &config.lock_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            debug(format_args!(
+                "ignoring inherited lock fd {fd}: it does not match {}",
+                config.lock_path.display()
+            ));
+            return None;
+        }
+        Err(error) => {
+            debug(format_args!(
+                "ignoring inherited lock fd {fd}: failed to verify lock path {}: {error}",
+                config.lock_path.display()
+            ));
+            return None;
+        }
     }
 
     if let Err(error) = try_lock_exclusive(fd) {
@@ -248,6 +280,20 @@ fn inherited_lock() -> Option<CleanLock> {
     }
 
     Some(CleanLock::Inherited(fd))
+}
+
+fn fd_matches_path(fd: RawFd, path: &Path) -> io::Result<bool> {
+    // SAFETY: `BorrowedFd` does not take ownership of `fd`; it is only used for
+    // the duration of this fstat call.
+    let fd_stat = fstat(unsafe { BorrowedFd::borrow_raw(fd) }).map_err(nix_to_io)?;
+    // `symlink_metadata` so a symlink swap can't satisfy the inode check by
+    // pointing at a file with the same (dev, ino) as the inherited fd.
+    let path_metadata = fs::symlink_metadata(path)?;
+
+    Ok(
+        fd_stat.st_dev as u64 == path_metadata.dev()
+            && fd_stat.st_ino as u64 == path_metadata.ino(),
+    )
 }
 
 fn nix_to_io(errno: nix::errno::Errno) -> io::Error {
@@ -278,49 +324,61 @@ fn touch_stamp(path: &Path) {
     }
 }
 
-fn clean_tmp_root() {
+fn clean_tmp_root(mode: CleanMode) {
     let Some(root) = tmp_root_from_env() else {
-        debug(format_args!("skipping cleanup: tmp root is unavailable"));
+        report_skip(
+            mode,
+            format_args!("skipping cleanup: tmp root is unavailable"),
+        );
         return;
     };
 
     if let Some(error) = root_safety_error(&root) {
-        debug(format_args!(
-            "skipping cleanup for {}: {error}",
-            root.display()
-        ));
+        report_skip(
+            mode,
+            format_args!("skipping cleanup for {}: {error}", root.display()),
+        );
         return;
     }
 
     let ttl = env_duration("USR_TMPFILES_TTL_SEC", DEFAULT_TTL_SEC);
     let now = SystemTime::now();
     let Ok(root_metadata) = fs::symlink_metadata(&root) else {
-        debug(format_args!(
-            "skipping cleanup: tmp root {} is missing or unreadable",
-            root.display()
-        ));
+        report_skip(
+            mode,
+            format_args!(
+                "skipping cleanup: tmp root {} is missing or unreadable",
+                root.display()
+            ),
+        );
         return;
     };
     if !root_metadata.is_dir() {
-        debug(format_args!(
-            "skipping cleanup: tmp root {} is not a directory",
-            root.display()
-        ));
+        report_skip(
+            mode,
+            format_args!(
+                "skipping cleanup: tmp root {} is not a directory",
+                root.display()
+            ),
+        );
         return;
     }
 
     let root_dev = root_metadata.dev();
     let Ok(entries) = fs::read_dir(&root) else {
-        debug(format_args!(
-            "skipping cleanup: tmp root {} cannot be read",
-            root.display()
-        ));
+        report_skip(
+            mode,
+            format_args!(
+                "skipping cleanup: tmp root {} cannot be read",
+                root.display()
+            ),
+        );
         return;
     };
 
     for entry in entries {
         match entry {
-            Ok(entry) => clean_entry(&entry.path(), now, ttl, root_dev),
+            Ok(entry) => clean_entry(&entry.path(), now, ttl, root_dev, mode),
             Err(error) => debug(format_args!(
                 "failed to read entry under {}: {error}",
                 root.display()
@@ -346,10 +404,17 @@ fn root_safety_error(root: &Path) -> Option<&'static str> {
         return Some("canonical path is a protected root");
     }
 
-    if let Some(home) = non_empty_env_path("HOME")
-        && fs::canonicalize(home).is_ok_and(|canonical_home| canonical_root == canonical_home)
-    {
+    let Some(home) = non_empty_env_path("HOME") else {
+        return Some("HOME is unavailable");
+    };
+    let Ok(canonical_home) = fs::canonicalize(home) else {
+        return Some("HOME cannot be canonicalized");
+    };
+    if canonical_root == canonical_home {
         return Some("path resolves to HOME");
+    }
+    if !canonical_root.starts_with(&canonical_home) {
+        return Some("path is outside HOME");
     }
 
     None
@@ -358,9 +423,16 @@ fn root_safety_error(root: &Path) -> Option<&'static str> {
 fn is_known_unsafe_root(path: &Path) -> bool {
     path_has_exact_components(path, &[])
         || path_has_exact_components(path, &["tmp"])
+        || path_has_exact_components(path, &["bin"])
+        || path_has_exact_components(path, &["etc"])
+        || path_has_exact_components(path, &["opt"])
         || path_has_exact_components(path, &["private", "tmp"])
         || path_has_exact_components(path, &["var", "tmp"])
         || path_has_exact_components(path, &["private", "var", "tmp"])
+        || path_has_exact_components(path, &["root"])
+        || path_has_exact_components(path, &["sbin"])
+        || path_has_exact_components(path, &["usr"])
+        || path_has_exact_components(path, &["var"])
         || path_has_exact_components(path, &["home"])
         || path_has_exact_components(path, &["Users"])
 }
@@ -381,7 +453,7 @@ fn path_has_exact_components(path: &Path, expected: &[&str]) -> bool {
     components.next().is_none()
 }
 
-fn clean_entry(path: &Path, now: SystemTime, ttl: Duration, root_dev: u64) {
+fn clean_entry(path: &Path, now: SystemTime, ttl: Duration, root_dev: u64, mode: CleanMode) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         debug(format_args!(
             "skipping entry {}: metadata is unavailable",
@@ -404,23 +476,45 @@ fn clean_entry(path: &Path, now: SystemTime, ttl: Duration, root_dev: u64) {
         }
 
         let mut paths = Vec::new();
-        match collect_deletable_tree(path, now, ttl, root_dev, &mut paths)
-            .and_then(|()| delete_collected_tree(&paths, now, ttl, root_dev))
-        {
-            Ok(()) => {}
-            Err(error) => debug(format_args!(
-                "preserving {}: directory cleanup was not proven safe: {error}",
-                path.display()
-            )),
+        match collect_deletable_tree(path, now, ttl, root_dev, &mut paths) {
+            Ok(()) => match mode {
+                CleanMode::Delete => {
+                    if let Err(error) = delete_collected_tree(&paths, now, ttl, root_dev) {
+                        debug(format_args!(
+                            "preserving {}: directory cleanup was not proven safe: {error}",
+                            path.display()
+                        ));
+                    }
+                }
+                CleanMode::DryRun => print_dry_run_candidate(path),
+            },
+            Err(error) => {
+                debug(format_args!(
+                    "preserving {}: directory cleanup was not proven safe: {error}",
+                    path.display()
+                ));
+            }
         }
     } else if is_old(&metadata, now, ttl) {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) => debug(format_args!(
-                "failed to remove old entry {}: {error}",
-                path.display()
-            )),
+        match mode {
+            CleanMode::Delete => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) => debug(format_args!(
+                    "failed to remove old entry {}: {error}",
+                    path.display()
+                )),
+            },
+            CleanMode::DryRun => print_dry_run_candidate(path),
         }
+    }
+}
+
+fn print_dry_run_candidate(path: &Path) {
+    if let Err(error) = writeln!(io::stdout(), "{}", path.display()) {
+        debug(format_args!(
+            "failed to print dry-run candidate {}: {error}",
+            path.display()
+        ));
     }
 }
 
@@ -528,6 +622,16 @@ fn debug(args: fmt::Arguments<'_>) {
     }
 }
 
+fn report_skip(mode: CleanMode, args: fmt::Arguments<'_>) {
+    // Dry-run is interactive diagnostics; print skip reasons unconditionally so
+    // a misconfigured root surfaces without requiring USR_TMPFILES_DEBUG=1.
+    if matches!(mode, CleanMode::DryRun) {
+        eprintln!("usr-tmpfiles: {args}");
+    } else {
+        debug(args);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,10 +642,17 @@ mod tests {
     fn unsafe_roots_include_raw_and_macos_canonical_tmp_paths() {
         for path in [
             "/",
+            "/bin",
+            "/etc",
+            "/opt",
             "/tmp",
             "/tmp/",
             "/private/tmp",
             "/private/tmp/",
+            "/root",
+            "/sbin",
+            "/usr",
+            "/var",
             "/var/tmp",
             "/private/var/tmp",
             "/home",
@@ -552,6 +663,26 @@ mod tests {
 
         assert!(!is_known_unsafe_root(Path::new("/tmp/usr-tmpfiles")));
         assert!(!is_known_unsafe_root(Path::new("/Users/samuel/.local/tmp")));
+    }
+
+    #[test]
+    fn fd_match_requires_same_lock_file() {
+        let base = unique_test_dir("lock-fd-match");
+        let lock = base.join("lock");
+        let other = base.join("other");
+
+        fs::write(&lock, "").unwrap();
+        fs::write(&other, "").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+
+        assert!(fd_matches_path(file.as_raw_fd(), &lock).unwrap());
+        assert!(!fd_matches_path(file.as_raw_fd(), &other).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

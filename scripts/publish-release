@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "$root"
+
+if ! command -v gh >/dev/null 2>&1; then
+  echo "gh is required to publish GitHub releases" >&2
+  exit 127
+fi
+
+version_from_cargo() {
+  local pkgid version
+  pkgid="$(cargo pkgid)"
+  version="${pkgid##*#}"
+  version="${version##*@}"
+  printf '%s\n' "$version"
+}
+
+version="$(version_from_cargo)"
+tag="${TAG:-v$version}"
+title="${TITLE:-$tag}"
+notes="${NOTES:-Release $tag}"
+dist_dir="${DIST_DIR:-dist/$tag}"
+
+repo_args=()
+if [[ -n "${GH_REPO:-}" ]]; then
+  repo_args=(--repo "$GH_REPO")
+elif ! git remote get-url origin >/dev/null 2>&1; then
+  echo "GH_REPO is required because this repository has no origin remote" >&2
+  exit 1
+fi
+
+release_flags=(--title "$title")
+if [[ -n "${NOTES_FILE:-}" ]]; then
+  release_flags+=(--notes-file "$NOTES_FILE")
+else
+  release_flags+=(--notes "$notes")
+fi
+if [[ "${DRAFT:-0}" == "1" ]]; then
+  release_flags+=(--draft)
+fi
+if [[ "${PRERELEASE:-0}" == "1" ]]; then
+  release_flags+=(--prerelease)
+fi
+if [[ "${VERIFY_TAG:-1}" == "1" ]]; then
+  release_flags+=(--verify-tag)
+fi
+
+shopt -s nullglob
+assets=("$dist_dir"/usr-tmpfiles-"$tag"-*.tar.gz "$dist_dir"/usr-tmpfiles-"$tag"-*.tar.gz.sha256)
+shopt -u nullglob
+
+if [[ "${#assets[@]}" -eq 0 ]]; then
+  echo "no release assets found for $tag in $dist_dir/" >&2
+  echo "run: just package-all" >&2
+  echo "or:  TARGET=x86_64-unknown-linux-musl just package" >&2
+  exit 1
+fi
+
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  echo "would publish $tag"
+  if [[ "${#repo_args[@]}" -gt 0 ]]; then
+    echo "repo: ${repo_args[1]}"
+  else
+    echo "repo: inferred from git remote"
+  fi
+  echo "assets:"
+  printf '  %s\n' "${assets[@]}"
+  echo "release flags:"
+  printf '  %q\n' "${release_flags[@]}"
+  exit 0
+fi
+
+if gh release view "$tag" "${repo_args[@]}" >/dev/null 2>&1; then
+  upload_flags=()
+  if [[ "${CLOBBER:-0}" == "1" ]]; then
+    upload_flags+=(--clobber)
+  fi
+  gh release upload "$tag" "${assets[@]}" "${upload_flags[@]}" "${repo_args[@]}"
+else
+  gh release create "$tag" "${assets[@]}" "${release_flags[@]}" "${repo_args[@]}"
+fi
+
+echo "published $tag:"
+printf '  %s\n' "${assets[@]}"

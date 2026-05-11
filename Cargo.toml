@@ -2,7 +2,17 @@
 name = "usr-tmpfiles"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "A tiny Unix cleanup gate for a user-local ephemeral directory"
+repository = "https://github.com/samuelstevens/usr-tmpfiles"
+license = "MIT"
 publish = false
 
 [dependencies]
 nix = { version = "0.31.3", features = ["fs", "process"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

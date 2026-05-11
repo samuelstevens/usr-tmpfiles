@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "$root"
+
+version_from_cargo() {
+  local pkgid version
+  pkgid="$(cargo pkgid)"
+  version="${pkgid##*#}"
+  version="${version##*@}"
+  printf '%s\n' "$version"
+}
+
+write_checksum() {
+  local path="$1"
+  local dir file
+  dir="$(cd "$(dirname "$path")" && pwd)"
+  file="$(basename "$path")"
+
+  if command -v shasum >/dev/null 2>&1; then
+    (cd "$dir" && shasum -a 256 "$file" >"$file.sha256")
+  elif command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dir" && sha256sum "$file" >"$file.sha256")
+  else
+    echo "shasum or sha256sum is required to write checksums" >&2
+    exit 127
+  fi
+}
+
+version="$(version_from_cargo)"
+target="${TARGET:-}"
+
+native_platform() {
+  local os arch os_key arch_key
+  os="$(uname -s)"
+  arch="$(uname -m)"
+
+  case "$os" in
+    Darwin)
+      os_key="darwin"
+      ;;
+    Linux)
+      os_key="linux"
+      ;;
+    *)
+      echo "unsupported OS: $os" >&2
+      exit 1
+      ;;
+  esac
+
+  case "$arch" in
+    arm64 | aarch64)
+      arch_key="arm64"
+      ;;
+    x86_64 | amd64)
+      arch_key="x86_64"
+      ;;
+    *)
+      echo "unsupported architecture: $arch" >&2
+      exit 1
+      ;;
+  esac
+
+  printf '%s-%s\n' "$os_key" "$arch_key"
+}
+
+platform_for_target() {
+  case "$1" in
+    aarch64-apple-darwin)
+      echo "darwin-arm64"
+      ;;
+    x86_64-apple-darwin)
+      echo "darwin-x86_64"
+      ;;
+    aarch64-unknown-linux-musl)
+      echo "linux-arm64"
+      ;;
+    x86_64-unknown-linux-musl)
+      echo "linux-x86_64"
+      ;;
+    *)
+      echo "unsupported TARGET: $1" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [[ -n "$target" ]]; then
+  platform="$(platform_for_target "$target")"
+  binary_path="target/$target/release/usr-tmpfiles"
+else
+  platform="$(native_platform)"
+  binary_path="target/release/usr-tmpfiles"
+fi
+
+tag="v$version"
+dist_dir="${DIST_DIR:-dist/$tag}"
+asset="usr-tmpfiles-$tag-$platform.tar.gz"
+asset_path="$dist_dir/$asset"
+
+if [[ -n "$target" ]]; then
+  case "$target" in
+    *-unknown-linux-musl)
+      RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C linker=rust-lld" cargo build --release --target "$target"
+      ;;
+    *)
+      cargo build --release --target "$target"
+      ;;
+  esac
+else
+  cargo build --release
+fi
+
+package_dir="$(mktemp -d "${TMPDIR:-/tmp}/usr-tmpfiles-package.XXXXXX")"
+trap 'rm -rf "$package_dir"' EXIT
+
+mkdir -p "$dist_dir"
+rm -f "$asset_path" "$asset_path.sha256"
+cp "$binary_path" "$package_dir/usr-tmpfiles"
+cp README.md LICENSE "$package_dir/"
+chmod 0755 "$package_dir/usr-tmpfiles"
+
+tar -C "$package_dir" -czf "$asset_path" usr-tmpfiles README.md LICENSE
+write_checksum "$asset_path"
+
+echo "created $asset_path"
+echo "created $asset_path.sha256"
