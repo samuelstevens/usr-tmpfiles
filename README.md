@@ -65,16 +65,14 @@ usr-tmpfiles --dry-run
 
 ## Startup Hooks
 
-Fish:
+Fish — run inside a fish shell:
 
-```bash
-mkdir -p "$HOME/.config/fish/conf.d"
-cat >"$HOME/.config/fish/conf.d/usr-tmpfiles.fish" <<'EOF'
-set -l usr_tmpfiles_bin "$HOME/.local/bin/usr-tmpfiles"
+```fish
+mkdir -p ~/.config/fish/conf.d
+echo 'set -l usr_tmpfiles_bin "$HOME/.local/bin/usr-tmpfiles"
 if test -x "$usr_tmpfiles_bin"
     command "$usr_tmpfiles_bin"
-end
-EOF
+end' > ~/.config/fish/conf.d/usr-tmpfiles.fish
 ```
 
 Bash or zsh — append to `~/.bashrc` or `~/.zshrc`:
