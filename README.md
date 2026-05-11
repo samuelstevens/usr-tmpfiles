@@ -48,21 +48,36 @@ Install somewhere else:
 PREFIX="$HOME/opt" just install
 ```
 
+## First Run
+
+Create the tmp root if it does not already exist:
+
+```bash
+mkdir -p "$HOME/.local/tmp"
+```
+
+Verify the binary:
+
+```bash
+usr-tmpfiles --version
+usr-tmpfiles --dry-run
+```
+
 ## Startup Hooks
 
 Fish:
 
 ```bash
-just install-fish
+mkdir -p "$HOME/.config/fish/conf.d"
+cat >"$HOME/.config/fish/conf.d/usr-tmpfiles.fish" <<'EOF'
+set -l usr_tmpfiles_bin "$HOME/.local/bin/usr-tmpfiles"
+if test -x "$usr_tmpfiles_bin"
+    command "$usr_tmpfiles_bin"
+end
+EOF
 ```
 
-This writes:
-
-```text
-$HOME/.config/fish/conf.d/usr-tmpfiles.fish
-```
-
-Bash or zsh:
+Bash or zsh — append to `~/.bashrc` or `~/.zshrc`:
 
 ```sh
 if [ -x "$HOME/.local/bin/usr-tmpfiles" ]; then
@@ -70,11 +85,9 @@ if [ -x "$HOME/.local/bin/usr-tmpfiles" ]; then
 fi
 ```
 
-If the binary is installed somewhere non-default, point the hook at that path:
-
-```bash
-USR_TMPFILES_BIN="$HOME/opt/bin/usr-tmpfiles" just install-fish
-```
+From a source checkout, the fish hook can be written with `just install-fish`.
+Override the binary path with `USR_TMPFILES_BIN="$HOME/opt/bin/usr-tmpfiles"`
+if it is installed somewhere non-default.
 
 ## Configuration
 
