@@ -1,12 +1,15 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
+
+use nix::fcntl::{FcntlArg, FdFlag, FlockArg, fcntl};
+use nix::unistd::setsid;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -14,21 +17,15 @@ const DEFAULT_CLEAN_INTERVAL_SEC: u64 = 60 * 60;
 const DEFAULT_TTL_SEC: u64 = 24 * 60 * 60;
 const LOCK_FD_ENV: &str = "USR_TMPFILES_LOCK_FD";
 
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
-const F_GETFD: i32 = 1;
-const F_SETFD: i32 = 2;
-const FD_CLOEXEC: i32 = 1;
-
-unsafe extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-}
-
 struct Config {
     state_dir: PathBuf,
     stamp_path: PathBuf,
     lock_path: PathBuf,
+}
+
+enum CleanLock {
+    File(File),
+    Inherited(RawFd),
 }
 
 pub fn run_gate() {
@@ -60,11 +57,12 @@ pub fn run_clean() {
         return;
     };
 
-    let Some(lock_file) = inherited_lock().or_else(|| acquire_clean_lock(&config)) else {
+    let Some(lock) = inherited_lock().or_else(|| acquire_clean_lock(&config).map(CleanLock::File))
+    else {
         return;
     };
 
-    let _lock_file = lock_file;
+    let _lock_fd = lock.fd();
     touch_stamp(&config.stamp_path);
     clean_tmp_root();
 }
@@ -84,6 +82,15 @@ impl Config {
             stamp_path,
             lock_path,
         })
+    }
+}
+
+impl CleanLock {
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::File(file) => file.as_raw_fd(),
+            Self::Inherited(fd) => *fd,
+        }
     }
 }
 
@@ -151,15 +158,15 @@ fn acquire_clean_lock(config: &Config) -> Option<File> {
 }
 
 fn try_lock_exclusive(fd: RawFd) -> io::Result<()> {
-    let result = unsafe { flock(fd, LOCK_EX | LOCK_NB) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    // The RAII `Flock` wrapper unlocks on drop, but lock handoff to the cleaner
+    // needs the parent to close its fd without explicitly unlocking the child.
+    #[allow(deprecated)]
+    nix::fcntl::flock(fd, FlockArg::LockExclusiveNonblock).map_err(nix_to_io)
 }
 
 fn spawn_cleaner(lock_file: File) -> io::Result<()> {
+    clear_close_on_exec(&lock_file)?;
+
     let lock_fd = lock_file.as_raw_fd();
     let mut command = Command::new(env::current_exe()?);
     command
@@ -170,34 +177,38 @@ fn spawn_cleaner(lock_file: File) -> io::Result<()> {
         .stderr(Stdio::null());
 
     unsafe {
-        command.pre_exec(move || clear_close_on_exec(lock_fd));
+        command.pre_exec(start_detached_session);
     }
 
     command.spawn()?;
     Ok(())
 }
 
-fn clear_close_on_exec(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { fcntl(fd, F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
+fn clear_close_on_exec(file: &File) -> io::Result<()> {
+    let flags = fcntl(file, FcntlArg::F_GETFD).map_err(nix_to_io)?;
+    let mut flags = FdFlag::from_bits_truncate(flags);
+    flags.remove(FdFlag::FD_CLOEXEC);
 
-    let result = unsafe { fcntl(fd, F_SETFD, flags & !FD_CLOEXEC) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    fcntl(file, FcntlArg::F_SETFD(flags))
+        .map(drop)
+        .map_err(nix_to_io)
 }
 
-fn inherited_lock() -> Option<File> {
+fn start_detached_session() -> io::Result<()> {
+    setsid().map(drop).map_err(nix_to_io)
+}
+
+fn inherited_lock() -> Option<CleanLock> {
     let fd = env::var(LOCK_FD_ENV).ok()?.parse::<RawFd>().ok()?;
-    if fd < 0 || unsafe { fcntl(fd, F_GETFD) } < 0 {
+    if fd < 0 || try_lock_exclusive(fd).is_err() {
         return None;
     }
 
-    Some(unsafe { File::from_raw_fd(fd) })
+    Some(CleanLock::Inherited(fd))
+}
+
+fn nix_to_io(errno: nix::errno::Errno) -> io::Error {
+    io::Error::from_raw_os_error(errno as i32)
 }
 
 fn touch_stamp(path: &Path) {

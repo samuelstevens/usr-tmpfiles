@@ -3,3 +3,6 @@ name = "usr-tmpfiles"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+nix = { version = "0.31.3", features = ["fs", "process"] }
